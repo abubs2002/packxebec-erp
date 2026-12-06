@@ -30,13 +30,33 @@ st.set_page_config(
 # অ্যাডমিন লগইন বা পেজ পরিবর্তনের পর অটোমেটিক একদম ওপরে স্ক্রল করা
 if st.session_state.get("scroll_to_top"):
     components.html(
-        """
+        f"""
+        <!-- {datetime.now().timestamp()} -->
         <script>
-            var main = window.parent.document.querySelector('section.main');
-            if (main) { main.scrollTo({top: 0, behavior: 'instant'}); }
-            var app = window.parent.document.querySelector('[data-testid="stAppViewContainer"]');
-            if (app) { app.scrollTo({top: 0, behavior: 'instant'}); }
-            window.parent.scrollTo(0, 0);
+            function forceScrollTop() {{
+                const doc = window.parent.document;
+                const selectors = [
+                    '[data-testid="stMain"]',
+                    '[data-testid="stAppViewContainer"]',
+                    'section.main',
+                    '.main'
+                ];
+                selectors.forEach(sel => {{
+                    const el = doc.querySelector(sel);
+                    if (el) {{
+                        el.scrollTop = 0;
+                        el.scrollTo({{top: 0, behavior: 'instant'}});
+                    }}
+                }});
+                const topAnchor = doc.querySelector('.clean-hero-wrap');
+                if (topAnchor) {{
+                    topAnchor.scrollIntoView({{behavior: 'instant', block: 'start'}});
+                }}
+                window.parent.scrollTo(0, 0);
+            }}
+            forceScrollTop();
+            setTimeout(forceScrollTop, 100);
+            setTimeout(forceScrollTop, 350);
         </script>
         """,
         height=0
@@ -426,7 +446,7 @@ def check_returning_customer(phone_str):
         (p,)
     )
     ord_row = c.fetchone()
-    c.execute("SELECT DISTINCT dimensions FROM orders WHERE phone=?", (p,))
+    c.execute("SELECT DISTINCT dimensions FROM orders WHERE phone=? AND status != 'Quotation'", (p,))
     prev_dims = [r[0] for r in c.fetchall() if r[0]]
     conn.close()
 
@@ -436,7 +456,7 @@ def check_returning_customer(phone_str):
         return {
             "name": name_val,
             "phone": p,
-            "order_count": max(ord_cnt, cust_row[1] if cust_row else 0),
+            "order_count": ord_cnt,
             "total_billed": ord_row[1] or 0.0,
             "total_paid": ord_row[2] or 0.0,
             "total_due": ord_row[3] or 0.0,
@@ -1091,7 +1111,12 @@ else:
 if not st.session_state.admin_logged_in:
     if get_stat("enable_customer_login", "1") == "1" and st.session_state.show_cust_panel:
         if st.session_state.cust_user:
+            # লগইন করা কাস্টমারের সর্বশেষ অর্ডার ও বাকি ডাটা রিফ্রেশ করা
+            fresh_u = check_returning_customer(st.session_state.cust_user["phone"])
+            if fresh_u:
+                st.session_state.cust_user = fresh_u
             u = st.session_state.cust_user
+
             c_top1, c_top2 = st.columns([3, 1])
             with c_top1:
                 st.markdown(
@@ -1139,11 +1164,11 @@ if not st.session_state.admin_logged_in:
                     c.execute("SELECT name FROM customers WHERE phone=? AND password=?", (l_phone.strip(), l_pass.strip()))
                     r = c.fetchone()
                     conn.close()
-                    rec = check_returning_customer(l_phone.strip())
-                    if r or rec:
+                    if r:
+                        rec = check_returning_customer(l_phone.strip())
                         st.session_state.cust_user = rec if rec else {
                             "name": r[0], "phone": l_phone.strip(),
-                            "order_count": 1, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
+                            "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
                         }
                         st.rerun()
                     else:
@@ -1159,7 +1184,7 @@ if not st.session_state.admin_logged_in:
                         conn = get_conn()
                         c = conn.cursor()
                         c.execute(
-                            "INSERT OR REPLACE INTO customers VALUES (?, ?, ?, ?, 1)",
+                            "INSERT OR REPLACE INTO customers VALUES (?, ?, ?, ?, 0)",
                             (r_phone.strip(), r_name.strip(), r_pass.strip(), datetime.now().strftime("%Y-%m-%d"))
                         )
                         conn.commit()
@@ -1264,6 +1289,8 @@ if not st.session_state.admin_logged_in:
         fc1, fc2 = st.columns(2)
         cust_phone = fc1.text_input(tr("মোবাইল নম্বর *", "Mobile Number *"), value=default_phone, placeholder="01XXXXXXXXX")
         live_old_record = st.session_state.cust_user or check_returning_customer(cust_phone)
+        is_returning_client = bool(live_old_record and live_old_record.get("order_count", 0) > 0)
+
         if live_old_record and not default_name:
             default_name = live_old_record["name"]
 
@@ -1271,13 +1298,13 @@ if not st.session_state.admin_logged_in:
 
         current_dim_str1 = f"{length}x{width}x{height}"
         current_dim_str2 = f"{int(length) if length.is_integer() else length}x{int(width) if width.is_integer() else width}x{int(height) if height.is_integer() else height}"
-        prev_dims_list = live_old_record.get("prev_dims", []) if live_old_record else []
+        prev_dims_list = live_old_record.get("prev_dims", []) if is_returning_client else []
         is_same_size = (current_dim_str1 in prev_dims_list) or (current_dim_str2 in prev_dims_list)
 
         repeat_mode = "new_all"
         discount_reason = ""
 
-        if live_old_record:
+        if is_returning_client:
             st.markdown(tr("##### পুরাতন কাস্টমার অর্ডার ও ডিজাইন অপশন:", "##### Returning Customer Order & Design Options:"))
             if prev_dims_list:
                 st.caption(tr(
@@ -1348,7 +1375,7 @@ if not st.session_state.admin_logged_in:
         reg_unit_price = round(reg_unit_cost * margin, 2)
         reg_total_price = round(reg_unit_price * quantity, 2)
 
-        if live_old_record:
+        if is_returning_client:
             if repeat_mode == "exact_repeat":
                 applied_setup = 0.0
                 loyalty_mult = 0.95
@@ -1404,9 +1431,14 @@ if not st.session_state.admin_logged_in:
                     )
                 )
                 c.execute(
-                    "INSERT OR IGNORE INTO customers VALUES (?, ?, '1234', ?, 1)",
+                    "INSERT OR IGNORE INTO customers VALUES (?, ?, '1234', ?, 0)",
                     (cust_phone.strip(), cust_name.strip(), datetime.now().strftime("%Y-%m-%d"))
                 )
+                if status_val != "Quotation":
+                    c.execute(
+                        "UPDATE customers SET total_orders = total_orders + 1 WHERE phone=?",
+                        (cust_phone.strip(),)
+                    )
                 conn.commit()
                 conn.close()
                 st.success(tr(
@@ -1416,7 +1448,7 @@ if not st.session_state.admin_logged_in:
 
     with right_col:
         discount_html = ""
-        if live_old_record and discount_saved > 0:
+        if is_returning_client and discount_saved > 0:
             discount_html = (
                 f'<div style="background:rgba(34,197,94,0.15); border:1px solid #4ade80; padding:12px 14px; border-radius:10px; margin-top:12px;">'
                 f'<div style="color:#4ade80; font-weight:700; font-size:0.88rem;">{tr("মেম্বার অ্যাডজাস্টমেন্ট চালু হয়েছে!", "Member Pricing Applied!")}</div>'
