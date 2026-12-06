@@ -544,7 +544,7 @@ MSG_ICON_SVG = (
 )
 
 # ==========================================================
-# ৩. CSS: CLEAN FLAT HEADER + MOBILE RESPONSIVE LAYOUT
+# ৩. CSS: CLEAN FLAT HEADER + CENTERED BUTTONS (PC & MOBILE)
 # ==========================================================
 st.markdown("""
 <style>
@@ -862,6 +862,26 @@ div[data-testid="stPopover"] > button:hover {
     transform: translateY(-1px) !important;
 }
 
+/* পিসি এবং মোবাইল দুইটাতেই বাটনগুলোকে একদম মাঝখানে পাশাপাশি রাখা */
+div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    justify-content: center !important;
+    align-items: center !important;
+    gap: 10px !important;
+    margin-top: 4px !important;
+    margin-bottom: 6px !important;
+}
+div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) > div[data-testid="stColumn"]:not(:has(button)) {
+    display: none !important;
+}
+div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) > div[data-testid="stColumn"]:has(button) {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: fit-content !important;
+}
+
 /* ================= MOBILE RESPONSIVE FIX ================= */
 @media (max-width: 768px) {
     .block-container {
@@ -878,20 +898,6 @@ div[data-testid="stPopover"] > button:hover {
         font-size: 1.12rem !important;
         line-height: 1.35 !important;
         margin-top: 10px !important;
-    }
-    div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) {
-        flex-direction: row !important;
-        flex-wrap: nowrap !important;
-        gap: 8px !important;
-        margin-bottom: 6px !important;
-    }
-    div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) > div[data-testid="stColumn"]:not(:has(button)) {
-        display: none !important;
-    }
-    div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) > div[data-testid="stColumn"]:has(button) {
-        width: auto !important;
-        flex: 1 1 0% !important;
-        min-width: 0 !important;
     }
     .social-pill {
         padding: 4px 10px !important;
