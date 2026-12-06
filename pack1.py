@@ -101,7 +101,7 @@ class TursoCursor:
             return float(cell["value"])
         return cell.get("value")
 
-    def execute(self, sql, params=()):
+    def execute(self, sql, params=(), clear_cache=True):
         stmt = {"sql": sql}
         if params:
             stmt["args"] = [self._encode_arg(p) for p in params]
@@ -120,7 +120,7 @@ class TursoCursor:
         self._rows = [tuple(self._decode_cell(cell) for cell in row) for row in result.get("rows", [])]
         self._idx = 0
 
-        if sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+        if clear_cache and sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
             st.cache_data.clear()
         return self
 
@@ -405,13 +405,17 @@ def get_stat(key, default="0"):
     stats = get_all_stats_cached()
     return stats.get(key, default)
 
-def set_stat(key, val):
+def set_stat(key, val, clear_cache=True):
     conn = get_conn()
     c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", (key, str(val)))
+    if isinstance(c, TursoCursor):
+        c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", (key, str(val)), clear_cache=clear_cache)
+    else:
+        c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", (key, str(val)))
     conn.commit()
     conn.close()
-    st.cache_data.clear()
+    if clear_cache:
+        st.cache_data.clear()
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_all_options_df():
@@ -432,6 +436,7 @@ def get_catalog_df():
 def get_orders_df():
     return run_query("SELECT * FROM orders ORDER BY date DESC")
 
+@st.cache_data(ttl=30, show_spinner=False)
 def check_returning_customer(phone_str):
     if not phone_str or len(phone_str.strip()) < 6:
         return None
@@ -699,10 +704,10 @@ h1, h2, h3, h4, h5, label, .stMarkdown p, div[data-testid="stWidgetLabel"] p {
     background: linear-gradient(145deg, #0f172a 0%, #15203b 100%);
     border: 1px dashed #3b82f6;
     border-radius: 14px;
-    padding: 22px;
-    min-height: 235px;
+    padding: 20px;
+    min-height: 195px;
     position: relative;
-    margin-bottom: 20px;
+    margin-bottom: 8px;
     box-shadow: 0 10px 25px rgba(0,0,0,0.35);
 }
 .ov-header {
@@ -712,12 +717,11 @@ h1, h2, h3, h4, h5, label, .stMarkdown p, div[data-testid="stWidgetLabel"] p {
     font-size: 0.92rem;
     font-weight: 700;
     color: #cbd5e1;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
 }
-.ov-link { color: #60a5fa; font-size: 0.82rem; font-weight: 600; }
 .ov-sub { font-size: 0.8rem; color: #94a3b8; margin-bottom: 4px; }
 .ov-big {
-    font-size: 2.35rem;
+    font-size: 2.25rem;
     font-weight: 900;
     background: linear-gradient(90deg, #60a5fa, #a78bfa, #f472b6);
     -webkit-background-clip: text;
@@ -882,7 +886,7 @@ div[data-testid="stPopover"] > button:hover {
     transform: translateY(-1px) !important;
 }
 
-/* পিসি এবং মোবাইল দুইটাতেই বাটনগুলোকে একদম মাঝখানে পাশাপাশি রাখা */
+/* পিসি এবং মোবাইল দুইটাতেই ওপরের বাটনগুলোকে একদম মাঝখানে পাশাপাশি রাখা */
 div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) {
     display: flex !important;
     flex-direction: row !important;
@@ -1111,7 +1115,6 @@ else:
 if not st.session_state.admin_logged_in:
     if get_stat("enable_customer_login", "1") == "1" and st.session_state.show_cust_panel:
         if st.session_state.cust_user:
-            # লগইন করা কাস্টমারের সর্বশেষ অর্ডার ও বাকি ডাটা রিফ্রেশ করা
             fresh_u = check_returning_customer(st.session_state.cust_user["phone"])
             if fresh_u:
                 st.session_state.cust_user = fresh_u
@@ -1239,10 +1242,13 @@ if not st.session_state.admin_logged_in:
                 if st.button("Select & Customize", key=f"cbtn_{item['id']}"):
                     conn = get_conn()
                     c = conn.cursor()
-                    c.execute("UPDATE catalog SET clicks = clicks + 1 WHERE id=?", (item["id"],))
+                    if isinstance(c, TursoCursor):
+                        c.execute("UPDATE catalog SET clicks = clicks + 1 WHERE id=?", (item["id"],), clear_cache=False)
+                    else:
+                        c.execute("UPDATE catalog SET clicks = clicks + 1 WHERE id=?", (item["id"],))
                     conn.commit()
                     conn.close()
-                    set_stat("order_clicks", int(get_stat("order_clicks", "203")) + 1)
+                    set_stat("order_clicks", int(get_stat("order_clicks", "203")) + 1, clear_cache=False)
 
                     st.session_state.sel_box_type = item["box_type"] if item["box_type"] in box_options else box_options[0]
                     st.session_state.sel_material = item["material"] if item["material"] in mat_options else mat_options[0]
@@ -1441,6 +1447,7 @@ if not st.session_state.admin_logged_in:
                     )
                 conn.commit()
                 conn.close()
+                st.cache_data.clear()
                 st.success(tr(
                     f"অর্ডার সফলভাবে সম্পন্ন হয়েছে! আপনার ট্র্যাকিং আইডি: **{order_id}**",
                     f"Order submitted successfully! Your Tracking ID: **{order_id}**"
@@ -1522,25 +1529,35 @@ else:
         with r1_c1:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ মোট বাকি ]", "[ Total Due ]")}</span><span class="ov-link">{tr("হিসাব →", "Accounts →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ মোট বাকি ]", "[ Total Due ]")}</span></div>'
                 f'<div class="ov-sub">{tr("কাস্টমারদের কাছে পাওনা", "Receivable from customers")}</div>'
                 f'<div class="ov-big">৳{to_bn_num(f"{total_due:,.0f}")}</div>'
                 f'<div class="ov-foot">{tr("সব কাস্টমার মিলিয়ে এখন পর্যন্ত যত টাকা বাকি।", "Total outstanding balance across all customers.")}</div>'
                 f'</div>', unsafe_allow_html=True
             )
+            if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_due"):
+                st.session_state.admin_menu_key = "accounts"
+                st.session_state.scroll_to_top = True
+                st.rerun()
+
         with r1_c2:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ এই মাসে আদায় ]", "[ Collected This Month ]")}</span><span class="ov-link">{tr("হিসাব →", "Accounts →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ এই মাসে আদায় ]", "[ Collected This Month ]")}</span></div>'
                 f'<div class="ov-sub">{tr("হাতে পাওয়া টাকা", "Total received payments")}</div>'
                 f'<div class="ov-big">৳{to_bn_num(f"{total_collected:,.0f}")}</div>'
                 f'<div class="ov-foot">{tr("এই মাসে কাস্টমারদের কাছ থেকে যত টাকা পাওয়া গেছে।", "Total payments collected from customers this month.")}</div>'
                 f'</div>', unsafe_allow_html=True
             )
+            if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_col"):
+                st.session_state.admin_menu_key = "accounts"
+                st.session_state.scroll_to_top = True
+                st.rerun()
+
         with r1_c3:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ এই মাসের অর্ডার ও বিক্রি ]", "[ Monthly Orders & Sales ]")}</span><span class="ov-link">{tr("অর্ডার →", "Orders →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ এই মাসের অর্ডার ও বিক্রি ]", "[ Monthly Orders & Sales ]")}</span></div>'
                 f'<div style="display:flex; justify-content:space-between; align-items:center;">'
                 f'<div><div class="ov-sub">{tr("অর্ডার", "Orders")}</div><div class="ov-big" style="font-size:1.9rem;">{to_bn_num(order_count)}</div></div>'
                 f'<div><div class="ov-sub">{tr("বিক্রি", "Sales")}</div><div class="ov-big" style="font-size:1.9rem;">৳{to_bn_num(f"{total_sales:,.0f}")}</div></div>'
@@ -1549,12 +1566,18 @@ else:
                 f'<div class="ov-foot">{tr("দাম জানানো হয়েছে, কাস্টমার এখনো হ্যাঁ বলেননি।", "Price quoted, awaiting customer confirmation.")}</div>'
                 f'</div>', unsafe_allow_html=True
             )
+            if st.button(tr("অর্ডার দেখুন →", "Open Orders →"), key="ov_btn_ord"):
+                st.session_state.admin_menu_key = "orders"
+                st.session_state.scroll_to_top = True
+                st.rerun()
+
+        st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
         r2_c1, r2_c2, r2_c3 = st.columns(3, gap="medium")
         with r2_c1:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ আজকের ভিজিটর ]", "[ Visitors Today ]")}</span><span class="ov-link">{tr("ট্রাফিক →", "Traffic →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ আজকের ভিজিটর ]", "[ Visitors Today ]")}</span></div>'
                 f'<div style="display:flex; gap:45px; align-items:center;">'
                 f'<div><div class="ov-sub">{tr("আজ ভিজিটর", "Today")}</div><div class="ov-big">{to_bn_num(today_vis)}</div></div>'
                 f'<div><div class="ov-sub">{tr("এখন সাইটে", "Live Now")}</div><div class="ov-big">{to_bn_num(live_usr)}</div></div>'
@@ -1562,10 +1585,15 @@ else:
                 f'<div class="ov-foot">{tr("পেজ ভিউ:", "Page Views:")} {to_bn_num(page_vw)} | {tr("গত ৫ মিনিটে অ্যাক্টিভ", "Active in last 5 mins")}</div>'
                 f'</div>', unsafe_allow_html=True
             )
+            if st.button(tr("ট্রাফিক দেখুন →", "Open Traffic →"), key="ov_btn_trf"):
+                st.session_state.admin_menu_key = "traffic"
+                st.session_state.scroll_to_top = True
+                st.rerun()
+
         with r2_c2:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ অর্ডার ক্লিক বনাম অর্ডার ]", "[ Clicks vs Confirmed Orders ]")}</span><span class="ov-link">{tr("আগ্রহ →", "Interest →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ অর্ডার ক্লিক বনাম অর্ডার ]", "[ Clicks vs Confirmed Orders ]")}</span></div>'
                 f'<div style="display:flex; gap:45px; align-items:center;">'
                 f'<div><div class="ov-sub">{tr("মেসেঞ্জার/কল/ক্লিক", "Customize Clicks")}</div><div class="ov-big">{to_bn_num(ord_clicks)}</div></div>'
                 f'<div><div class="ov-sub">{tr("খাতায় তোলা অর্ডার", "Recorded Orders")}</div><div class="ov-big">{to_bn_num(order_count)}</div></div>'
@@ -1573,16 +1601,25 @@ else:
                 f'<div class="ov-foot">{tr("কাস্টমাইজ বাটনে যতবার ট্যাপ হয়েছে বনাম কনফার্ম অর্ডার।", "Total customize taps vs confirmed orders.")}</div>'
                 f'</div>', unsafe_allow_html=True
             )
+            if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int1"):
+                st.session_state.admin_menu_key = "interest"
+                st.session_state.scroll_to_top = True
+                st.rerun()
+
         with r2_c3:
             st.markdown(
                 f'<div class="ov-card">'
-                f'<div class="ov-header"><span>{tr("[ এই মাসের সেরা প্রোডাক্ট ]", "[ Top Product This Month ]")}</span><span class="ov-link">{tr("আগ্রহ →", "Interest →")}</span></div>'
+                f'<div class="ov-header"><span>{tr("[ এই মাসের সেরা প্রোডাক্ট ]", "[ Top Product This Month ]")}</span></div>'
                 f'<div style="font-size:1.05rem; font-weight:800; color:#f8fafc; margin-bottom:10px;">{best_prod_name}</div>'
                 f'<div style="display:flex; justify-content:space-between; align-items:center;">'
                 f'<div><div class="ov-sub">{tr("বিক্রি (পিস)", "Sold (Pcs)")}</div><div class="ov-big" style="font-size:1.85rem;">{to_bn_num(f"{best_prod_qty:,}")}</div></div>'
                 f'<div><div class="ov-sub">{tr("বিক্রির টাকা", "Revenue")}</div><div class="ov-big" style="font-size:1.85rem;">৳{to_bn_num(f"{best_prod_rev:,.0f}")}</div></div>'
                 f'</div></div>', unsafe_allow_html=True
             )
+            if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int2"):
+                st.session_state.admin_menu_key = "interest"
+                st.session_state.scroll_to_top = True
+                st.rerun()
 
     elif admin_key == "market":
         st.markdown(tr(
