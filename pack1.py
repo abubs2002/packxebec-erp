@@ -9,6 +9,7 @@ import io
 import base64
 import re
 import threading
+import hashlib
 
 try:
     from PIL import Image
@@ -477,6 +478,13 @@ def set_stats_batch(pairs):
     conn.close()
     get_all_stats_cached.clear()
 
+def get_admin_session_token():
+    pw = get_stat("admin_password", "admin123")
+    return hashlib.sha256(f"packxebec_adm_{pw}".encode("utf-8")).hexdigest()[:16]
+
+def get_cust_session_token(phone, password):
+    return hashlib.sha256(f"packxebec_cust_{phone}_{password}".encode("utf-8")).hexdigest()[:16]
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_options_df():
     return run_query("SELECT id, category, option_name, rate FROM custom_options ORDER BY category, id ASC")
@@ -611,6 +619,35 @@ if "show_cust_panel" not in st.session_state:
     st.session_state.show_cust_panel = False
 if "admin_menu_key" not in st.session_state:
     st.session_state.admin_menu_key = "overview"
+
+# রিফ্রেশ করলেও Admin Panel এবং Customer Panel লগইন ধরে রাখা
+VALID_ADMIN_TABS = {
+    "overview", "market", "orders", "customers", "accounts",
+    "products", "traffic", "interest", "search", "seo", "settings"
+}
+if not st.session_state.admin_logged_in:
+    url_adm = st.query_params.get("adm", "")
+    if url_adm and url_adm == get_admin_session_token():
+        st.session_state.admin_logged_in = True
+        url_tab = st.query_params.get("tab", "overview")
+        if url_tab in VALID_ADMIN_TABS:
+            st.session_state.admin_menu_key = url_tab
+
+if not st.session_state.cust_user:
+    url_cp = st.query_params.get("cp", "")
+    url_ct = st.query_params.get("ct", "")
+    if url_cp and url_ct:
+        cdf_auth = get_customers_df()
+        if not cdf_auth.empty:
+            match_c = cdf_auth[cdf_auth["phone"].astype(str) == str(url_cp)]
+            if not match_c.empty:
+                c_row = match_c.iloc[0]
+                if get_cust_session_token(str(c_row["phone"]), str(c_row["password"])) == url_ct:
+                    rec = check_returning_customer(str(c_row["phone"]))
+                    st.session_state.cust_user = rec if rec else {
+                        "name": str(c_row["name"]), "phone": str(c_row["phone"]),
+                        "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
+                    }
 
 def tr(bn_text, en_text):
     return en_text if st.session_state.get("lang_mode") == "EN" else bn_text
@@ -1194,6 +1231,7 @@ else:
             for m_key, m_lbl in ADMIN_MENU_LIST:
                 if st.button(m_lbl, key=f"adm_nav_{m_key}", type="primary", use_container_width=True):
                     st.session_state.admin_menu_key = m_key
+                    st.query_params["tab"] = m_key
                     st.session_state.scroll_to_top = True
                     st.rerun()
 
@@ -1205,6 +1243,8 @@ else:
     with nav_e:
         if st.button(tr("লগআউট", "Exit"), key="top_adm_exit_btn", type="primary"):
             st.session_state.admin_logged_in = False
+            st.query_params.pop("adm", None)
+            st.query_params.pop("tab", None)
             st.session_state.scroll_to_top = True
             st.rerun()
 
@@ -1483,6 +1523,8 @@ if not st.session_state.admin_logged_in:
                 if st.button(tr("কাস্টমার লগআউট", "Customer Logout")):
                     st.session_state.cust_user = None
                     st.session_state.show_cust_panel = False
+                    st.query_params.pop("cp", None)
+                    st.query_params.pop("ct", None)
                     st.rerun()
                 if st.button(tr("প্যানেল বন্ধ করুন", "Close Panel")):
                     st.session_state.show_cust_panel = False
@@ -1519,6 +1561,8 @@ if not st.session_state.admin_logged_in:
                             "name": r[0], "phone": l_phone.strip(),
                             "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
                         }
+                        st.query_params["cp"] = l_phone.strip()
+                        st.query_params["ct"] = get_cust_session_token(l_phone.strip(), l_pass.strip())
                         st.rerun()
                     else:
                         st.error(tr("মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।", "Invalid mobile number or password."))
@@ -1541,6 +1585,8 @@ if not st.session_state.admin_logged_in:
                         get_customers_df.clear()
                         check_returning_customer.clear()
                         st.session_state.cust_user = check_returning_customer(r_phone.strip())
+                        st.query_params["cp"] = r_phone.strip()
+                        st.query_params["ct"] = get_cust_session_token(r_phone.strip(), r_pass.strip())
                         st.rerun()
                     else:
                         st.warning(tr("সবগুলো ঘর পূরণ করুন।", "Please fill in all fields."))
@@ -1650,6 +1696,7 @@ else:
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_due"):
                 st.session_state.admin_menu_key = "accounts"
+                st.query_params["tab"] = "accounts"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -1664,6 +1711,7 @@ else:
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_col"):
                 st.session_state.admin_menu_key = "accounts"
+                st.query_params["tab"] = "accounts"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -1681,6 +1729,7 @@ else:
             )
             if st.button(tr("অর্ডার দেখুন →", "Open Orders →"), key="ov_btn_ord"):
                 st.session_state.admin_menu_key = "orders"
+                st.query_params["tab"] = "orders"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -1700,6 +1749,7 @@ else:
             )
             if st.button(tr("ট্রাফিক দেখুন →", "Open Traffic →"), key="ov_btn_trf"):
                 st.session_state.admin_menu_key = "traffic"
+                st.query_params["tab"] = "traffic"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -1716,6 +1766,7 @@ else:
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int1"):
                 st.session_state.admin_menu_key = "interest"
+                st.query_params["tab"] = "interest"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -1731,6 +1782,7 @@ else:
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int2"):
                 st.session_state.admin_menu_key = "interest"
+                st.query_params["tab"] = "interest"
                 st.session_state.scroll_to_top = True
                 st.rerun()
 
@@ -2084,6 +2136,7 @@ else:
                         st.error(tr("নতুন পাসওয়ার্ড দুটি মেলেনি!", "New passwords do not match!"))
                     else:
                         set_stat("admin_password", new_pw_input.strip())
+                        st.query_params["adm"] = get_admin_session_token()
                         st.success(tr("অ্যাডমিন পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে!", "Admin password changed successfully!"))
 
 # ==========================================================
@@ -2141,6 +2194,8 @@ with f_col2:
                 real_adm_pw = get_stat("admin_password", "admin123")
                 if adm_pw == real_adm_pw:
                     st.session_state.admin_logged_in = True
+                    st.query_params["adm"] = get_admin_session_token()
+                    st.query_params["tab"] = st.session_state.admin_menu_key
                     st.session_state.scroll_to_top = True
                     st.rerun()
                 else:
