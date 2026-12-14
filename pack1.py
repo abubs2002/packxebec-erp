@@ -9,6 +9,7 @@ import io
 import base64
 import re
 import threading
+import hashlib
 
 try:
     from PIL import Image
@@ -100,7 +101,6 @@ class TursoCursor:
         return self
 
     def execute_batch(self, statements):
-        """একটি সিঙ্গেল HTTP রিকোয়েস্টে একাধিক SQL কোয়েরি চালানো (ল্যাগ ৭০% কমায়)"""
         reqs = []
         for sql, params in statements:
             stmt = {"sql": sql}
@@ -179,7 +179,6 @@ def run_query(query, params=()):
     return pd.DataFrame(rows, columns=cols)
 
 def compress_image_to_data_uri(uploaded_file, max_size=(700, 700), quality=78):
-    """নতুন আপলোড করা ছবি অটো-কম্প্রেস করে ৩০-৬০ KB করে দেয় (পুরোনো ছবিতে হাত দেয় না)"""
     raw_bytes = uploaded_file.getvalue()
     if PIL_AVAILABLE:
         try:
@@ -410,7 +409,7 @@ def init_db():
 
 init_db()
 
-# হাই-স্পিড টার্গেটেড ক্যাশড ফাংশনসমূহ (একটি বদলালে অন্যগুলোর ক্যাশ মুছবে না)
+# হাই-স্পিড টার্গেটেড ক্যাশড ফাংশনসমূহ
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_stats_cached():
     df = run_query("SELECT stat_key, stat_val FROM site_stats")
@@ -429,6 +428,11 @@ def set_stat(key, val, clear_cache=True):
     conn.close()
     if clear_cache:
         get_all_stats_cached.clear()
+
+def get_admin_session_token():
+    """অ্যাডমিন পাসওয়ার্ড থেকে সিকিউর হ্যাশ টোকেন তৈরি (রিফ্রেশে লগইন ধরে রাখার জন্য)"""
+    pw = get_stat("admin_password", "admin123")
+    return hashlib.sha256(f"packxebec_erp_auth_{pw}".encode("utf-8")).hexdigest()[:16]
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_options_df():
@@ -454,7 +458,6 @@ def get_customers_df():
     return run_query("SELECT phone, name, password, join_date, total_orders FROM customers")
 
 def log_sample_click_async(item_id, new_order_clicks):
-    """Select & Customize ক্লিক ল্যাগ-ফ্রি রাখতে ব্যাকগ্রাউন্ড থ্রেডে কাউন্টার আপডেট"""
     is_cloud = is_cloud_db_active()
     t_url = st.secrets["TURSO_DATABASE_URL"].strip() if is_cloud else None
     t_tok = st.secrets["TURSO_AUTH_TOKEN"].strip() if is_cloud else None
@@ -561,6 +564,24 @@ defaults_ss = {
 for k, v in defaults_ss.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+# ব্রাউজার রিফ্রেশ করলেও অ্যাডমিন সেশন ও বর্তমান ট্যাব ধরে রাখা
+VALID_ADMIN_TABS = {
+    "overview", "market", "orders", "customers", "accounts",
+    "products", "traffic", "interest", "search", "seo", "settings"
+}
+if not st.session_state.admin_logged_in:
+    url_tok = st.query_params.get("adm", "")
+    if url_tok and url_tok == get_admin_session_token():
+        st.session_state.admin_logged_in = True
+        url_tab = st.query_params.get("tab", "overview")
+        if url_tab in VALID_ADMIN_TABS:
+            st.session_state.admin_menu_key = url_tab
+
+def set_admin_tab(tab_key):
+    st.session_state.admin_menu_key = tab_key
+    st.query_params["tab"] = tab_key
+    st.session_state.scroll_to_top = True
 
 def tr(bn_text, en_text):
     return en_text if st.session_state.get("lang_mode") == "EN" else bn_text
@@ -1143,6 +1164,7 @@ else:
     with nav_e:
         if st.button(tr("লগআউট", "Exit"), key="top_adm_exit_btn", type="primary"):
             st.session_state.admin_logged_in = False
+            st.query_params.clear()
             st.session_state.scroll_to_top = True
             st.rerun()
 
@@ -1316,7 +1338,6 @@ def render_customizer_section():
 
         estimated_profit = round(total_selling_price - total_prod_cost, 2)
 
-        # ফাইল আপলোড ও সাবমিট st.form-এর ভেতরে (ফাইল সিলেক্ট করলে পেজ ল্যাগ/হ্যাং হবে না)
         with st.form("order_submit_form", clear_on_submit=False):
             design_upload = st.file_uploader(
                 tr("আপনার বক্সের ডিজাইন / নতুন লোগো ফাইল যুক্ত করুন (.pdf, .ai, .psd, .png, .jpg, .zip)", "Upload Your Box Design / Artwork File (.pdf, .ai, .psd, .png, .jpg, .zip)"),
@@ -1569,7 +1590,7 @@ if not st.session_state.admin_logged_in:
     render_customizer_section()
 
 # ==========================================================
-# PART B: ADMIN BACKEND (CLEAN MENU + ZERO OVERLAP + FAST)
+# PART B: ADMIN BACKEND (REFRESH-PERSISTENT + FAST)
 # ==========================================================
 else:
     menu_keys = [k for k, _ in ADMIN_MENU_LIST]
@@ -1594,8 +1615,7 @@ else:
             label_visibility="collapsed"
         )
         if selected_menu != st.session_state.admin_menu_key:
-            st.session_state.admin_menu_key = selected_menu
-            st.session_state.scroll_to_top = True
+            set_admin_tab(selected_menu)
             st.rerun()
 
     admin_key = st.session_state.admin_menu_key
@@ -1637,8 +1657,7 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_due"):
-                st.session_state.admin_menu_key = "accounts"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("accounts")
                 st.rerun()
 
         with r1_c2:
@@ -1651,8 +1670,7 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_col"):
-                st.session_state.admin_menu_key = "accounts"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("accounts")
                 st.rerun()
 
         with r1_c3:
@@ -1668,8 +1686,7 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("অর্ডার দেখুন →", "Open Orders →"), key="ov_btn_ord"):
-                st.session_state.admin_menu_key = "orders"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("orders")
                 st.rerun()
 
         st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
@@ -1687,8 +1704,7 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("ট্রাফিক দেখুন →", "Open Traffic →"), key="ov_btn_trf"):
-                st.session_state.admin_menu_key = "traffic"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("traffic")
                 st.rerun()
 
         with r2_c2:
@@ -1703,8 +1719,7 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int1"):
-                st.session_state.admin_menu_key = "interest"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("interest")
                 st.rerun()
 
         with r2_c3:
@@ -1718,8 +1733,7 @@ else:
                 f'</div></div>', unsafe_allow_html=True
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int2"):
-                st.session_state.admin_menu_key = "interest"
-                st.session_state.scroll_to_top = True
+                set_admin_tab("interest")
                 st.rerun()
 
     elif admin_key == "market":
@@ -2091,6 +2105,7 @@ else:
                         st.error(tr("নতুন পাসওয়ার্ড দুটি মেলেনি!", "New passwords do not match!"))
                     else:
                         set_stat("admin_password", new_pw_input.strip())
+                        st.query_params["adm"] = get_admin_session_token()
                         st.success(tr("অ্যাডমিন পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে!", "Admin password changed successfully!"))
 
 # ==========================================================
@@ -2149,8 +2164,8 @@ with f_col2:
                     real_adm_pw = get_stat("admin_password", "admin123")
                     if adm_pw == real_adm_pw:
                         st.session_state.admin_logged_in = True
-                        st.session_state.admin_menu_key = "overview"
-                        st.session_state.scroll_to_top = True
+                        st.query_params["adm"] = get_admin_session_token()
+                        set_admin_tab("overview")
                         st.rerun()
                     else:
                         st.error(tr("ভুল পাসওয়ার্ড!", "Incorrect Password!"))
