@@ -482,9 +482,6 @@ def get_admin_session_token():
     pw = get_stat("admin_password", "admin123")
     return hashlib.sha256(f"packxebec_adm_{pw}".encode("utf-8")).hexdigest()[:16]
 
-def get_cust_session_token(phone, password):
-    return hashlib.sha256(f"packxebec_cust_{phone}_{password}".encode("utf-8")).hexdigest()[:16]
-
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_options_df():
     return run_query("SELECT id, category, option_name, rate FROM custom_options ORDER BY category, id ASC")
@@ -620,34 +617,22 @@ if "show_cust_panel" not in st.session_state:
 if "admin_menu_key" not in st.session_state:
     st.session_state.admin_menu_key = "overview"
 
-# রিফ্রেশ করলেও Admin Panel এবং Customer Panel লগইন ধরে রাখা
+# শুধু Admin Panel রিফ্রেশে লগইন ধরে রাখা
 VALID_ADMIN_TABS = {
     "overview", "market", "orders", "customers", "accounts",
     "products", "traffic", "interest", "search", "seo", "settings"
 }
 if not st.session_state.admin_logged_in:
     url_adm = st.query_params.get("adm", "")
-    if url_adm and url_adm == get_admin_session_token():
+    if isinstance(url_adm, list):
+        url_adm = url_adm[0] if url_adm else ""
+    if url_adm and str(url_adm) == get_admin_session_token():
         st.session_state.admin_logged_in = True
         url_tab = st.query_params.get("tab", "overview")
+        if isinstance(url_tab, list):
+            url_tab = url_tab[0] if url_tab else "overview"
         if url_tab in VALID_ADMIN_TABS:
             st.session_state.admin_menu_key = url_tab
-
-if not st.session_state.cust_user:
-    url_cp = st.query_params.get("cp", "")
-    url_ct = st.query_params.get("ct", "")
-    if url_cp and url_ct:
-        cdf_auth = get_customers_df()
-        if not cdf_auth.empty:
-            match_c = cdf_auth[cdf_auth["phone"].astype(str) == str(url_cp)]
-            if not match_c.empty:
-                c_row = match_c.iloc[0]
-                if get_cust_session_token(str(c_row["phone"]), str(c_row["password"])) == url_ct:
-                    rec = check_returning_customer(str(c_row["phone"]))
-                    st.session_state.cust_user = rec if rec else {
-                        "name": str(c_row["name"]), "phone": str(c_row["phone"]),
-                        "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
-                    }
 
 def tr(bn_text, en_text):
     return en_text if st.session_state.get("lang_mode") == "EN" else bn_text
@@ -1225,6 +1210,13 @@ if not st.session_state.admin_logged_in:
 
     st.markdown(f'<div style="margin-top:6px;">{social_pills_html}</div>', unsafe_allow_html=True)
 else:
+    # অ্যাডমিন প্যানেল লোড হলে URL টোকেন নিশ্চিতভাবে সেট রাখা (রিফ্রেশে লগআউট হবে না)
+    adm_tok = get_admin_session_token()
+    if st.query_params.get("adm") != adm_tok:
+        st.query_params["adm"] = adm_tok
+    if st.query_params.get("tab") != st.session_state.admin_menu_key:
+        st.query_params["tab"] = st.session_state.admin_menu_key
+
     sp_l, nav_m, nav_l, nav_e, sp_r = st.columns([1.8, 1.2, 1.2, 1.2, 1.8], gap="small")
     with nav_m:
         with st.popover(tr("মেনু", "Menu"), use_container_width=True):
@@ -1243,8 +1235,7 @@ else:
     with nav_e:
         if st.button(tr("লগআউট", "Exit"), key="top_adm_exit_btn", type="primary"):
             st.session_state.admin_logged_in = False
-            st.query_params.pop("adm", None)
-            st.query_params.pop("tab", None)
+            st.query_params.clear()
             st.session_state.scroll_to_top = True
             st.rerun()
 
@@ -1496,7 +1487,7 @@ def render_customizer_section():
         )
 
 # ==========================================================
-# PART A: CUSTOMER STUDIO
+# PART A: CUSTOMER STUDIO (আগের মতোই অপরিবর্তিত)
 # ==========================================================
 if not st.session_state.admin_logged_in:
     if get_stat("enable_customer_login", "1") == "1" and st.session_state.show_cust_panel:
@@ -1523,8 +1514,6 @@ if not st.session_state.admin_logged_in:
                 if st.button(tr("কাস্টমার লগআউট", "Customer Logout")):
                     st.session_state.cust_user = None
                     st.session_state.show_cust_panel = False
-                    st.query_params.pop("cp", None)
-                    st.query_params.pop("ct", None)
                     st.rerun()
                 if st.button(tr("প্যানেল বন্ধ করুন", "Close Panel")):
                     st.session_state.show_cust_panel = False
@@ -1561,8 +1550,6 @@ if not st.session_state.admin_logged_in:
                             "name": r[0], "phone": l_phone.strip(),
                             "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
                         }
-                        st.query_params["cp"] = l_phone.strip()
-                        st.query_params["ct"] = get_cust_session_token(l_phone.strip(), l_pass.strip())
                         st.rerun()
                     else:
                         st.error(tr("মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।", "Invalid mobile number or password."))
@@ -1585,8 +1572,6 @@ if not st.session_state.admin_logged_in:
                         get_customers_df.clear()
                         check_returning_customer.clear()
                         st.session_state.cust_user = check_returning_customer(r_phone.strip())
-                        st.query_params["cp"] = r_phone.strip()
-                        st.query_params["ct"] = get_cust_session_token(r_phone.strip(), r_pass.strip())
                         st.rerun()
                     else:
                         st.warning(tr("সবগুলো ঘর পূরণ করুন।", "Please fill in all fields."))
