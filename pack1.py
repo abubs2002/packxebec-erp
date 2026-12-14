@@ -9,7 +9,6 @@ import io
 import base64
 import re
 import threading
-import hashlib
 
 try:
     from PIL import Image
@@ -36,8 +35,43 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# পুরোনো ও নতুন সব Streamlit ভার্সনে নিরাপদ fragment সাপোর্ট
 fragment_decorator = getattr(st, "fragment", lambda fn: fn)
+
+# অ্যাডমিন লগইন বা পেজ পরিবর্তনের পর অটোমেটিক একদম ওপরে স্ক্রল করা
+if st.session_state.get("scroll_to_top"):
+    components.html(
+        f"""
+        <!-- {datetime.now().timestamp()} -->
+        <script>
+            function forceScrollTop() {{
+                const doc = window.parent.document;
+                const selectors = [
+                    '[data-testid="stMain"]',
+                    '[data-testid="stAppViewContainer"]',
+                    'section.main',
+                    '.main'
+                ];
+                selectors.forEach(sel => {{
+                    const el = doc.querySelector(sel);
+                    if (el) {{
+                        el.scrollTop = 0;
+                        el.scrollTo({{top: 0, behavior: 'instant'}});
+                    }}
+                }});
+                const topAnchor = doc.querySelector('.clean-hero-wrap');
+                if (topAnchor) {{
+                    topAnchor.scrollIntoView({{behavior: 'instant', block: 'start'}});
+                }}
+                window.parent.scrollTo(0, 0);
+            }}
+            forceScrollTop();
+            setTimeout(forceScrollTop, 100);
+            setTimeout(forceScrollTop, 350);
+        </script>
+        """,
+        height=0
+    )
+    st.session_state.scroll_to_top = False
 
 DB_NAME = "packxebec_erp_v4.db"
 
@@ -51,7 +85,7 @@ def get_http_session():
     s.mount("https://", adapter)
     return s
 
-def _encode_turso_arg(val):
+def _encode_arg(val):
     if val is None:
         return {"type": "null"}
     if isinstance(val, bool):
@@ -62,7 +96,7 @@ def _encode_turso_arg(val):
         return {"type": "float", "value": float(val)}
     return {"type": "text", "value": str(val)}
 
-def _decode_turso_cell(cell):
+def _decode_cell(cell):
     t = cell.get("type")
     if t == "null":
         return None
@@ -83,7 +117,7 @@ class TursoCursor:
     def execute(self, sql, params=(), clear_cache=False):
         stmt = {"sql": sql}
         if params:
-            stmt["args"] = [_encode_turso_arg(p) for p in params]
+            stmt["args"] = [_encode_arg(p) for p in params]
         payload = {"requests": [{"type": "execute", "stmt": stmt}, {"type": "close"}]}
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
         session = get_http_session()
@@ -96,8 +130,10 @@ class TursoCursor:
         result = res0["response"]["result"]
         cols = result.get("cols", [])
         self.description = [(c["name"], None, None, None, None, None, None) for c in cols] if cols else None
-        self._rows = [tuple(_decode_turso_cell(cell) for cell in row) for row in result.get("rows", [])]
+        self._rows = [tuple(_decode_cell(cell) for cell in row) for row in result.get("rows", [])]
         self._idx = 0
+        if clear_cache and sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+            st.cache_data.clear()
         return self
 
     def execute_batch(self, statements):
@@ -105,7 +141,7 @@ class TursoCursor:
         for sql, params in statements:
             stmt = {"sql": sql}
             if params:
-                stmt["args"] = [_encode_turso_arg(p) for p in params]
+                stmt["args"] = [_encode_arg(p) for p in params]
             reqs.append({"type": "execute", "stmt": stmt})
         reqs.append({"type": "close"})
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
@@ -118,7 +154,7 @@ class TursoCursor:
             res = data["results"][idx]
             if res.get("type") == "error":
                 raise RuntimeError(res.get("error", {}).get("message", "Turso Batch Error"))
-            rows = [tuple(_decode_turso_cell(cell) for cell in row) for row in res["response"]["result"].get("rows", [])]
+            rows = [tuple(_decode_cell(cell) for cell in row) for row in res["response"]["result"].get("rows", [])]
             outputs.append(rows)
         return outputs
 
@@ -409,7 +445,7 @@ def init_db():
 
 init_db()
 
-# হাই-স্পিড টার্গেটেড ক্যাশড ফাংশনসমূহ
+# হাই-স্পিড টার্গেটেড ক্যাশড ডাটা ফাংশনসমূহ
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_stats_cached():
     df = run_query("SELECT stat_key, stat_val FROM site_stats")
@@ -429,10 +465,17 @@ def set_stat(key, val, clear_cache=True):
     if clear_cache:
         get_all_stats_cached.clear()
 
-def get_admin_session_token():
-    """অ্যাডমিন পাসওয়ার্ড থেকে সিকিউর হ্যাশ টোকেন তৈরি (রিফ্রেশে লগইন ধরে রাখার জন্য)"""
-    pw = get_stat("admin_password", "admin123")
-    return hashlib.sha256(f"packxebec_erp_auth_{pw}".encode("utf-8")).hexdigest()[:16]
+def set_stats_batch(pairs):
+    conn = get_conn()
+    c = conn.cursor()
+    if isinstance(c, TursoCursor):
+        c.execute_batch([("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", (k, str(v))) for k, v in pairs])
+    else:
+        for k, v in pairs:
+            c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", (k, str(v)))
+        conn.commit()
+    conn.close()
+    get_all_stats_cached.clear()
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_options_df():
@@ -489,7 +532,6 @@ def check_returning_customer(phone_str):
     p = phone_str.strip()
     conn = get_conn()
     c = conn.cursor()
-
     if isinstance(c, TursoCursor):
         res_list = c.execute_batch([
             ("SELECT name, total_orders FROM customers WHERE phone=?", (p,)),
@@ -545,43 +587,30 @@ def to_bn_num(val):
     return str(val).translate(str.maketrans(en, bn))
 
 # সেশন স্টেট ও ভাষা হেল্পার
-defaults_ss = {
-    "lang_mode": "BN",
-    "sel_box_type": "Tuck End Box (সুইডিশ বোর্ড স্ট্যান্ডার্ড)",
-    "sel_material": "300 GSM Swedish Board (Best Seller)",
-    "sel_finish": "Glossy Lamination (গ্লসি ফিনিশ)",
-    "sel_printing": "4 Color (CMYK Full Print)",
-    "sel_dims": (6.0, 4.0, 2.5),
-    "active_sample": "300 GSM Swedish Tuck Box",
-    "customizer_ver": 0,
-    "admin_logged_in": False,
-    "cust_user": None,
-    "show_cust_panel": False,
-    "admin_menu_key": "overview",
-    "scroll_to_top": False,
-    "scroll_to_customizer": False
-}
-for k, v in defaults_ss.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
-
-# ব্রাউজার রিফ্রেশ করলেও অ্যাডমিন সেশন ও বর্তমান ট্যাব ধরে রাখা
-VALID_ADMIN_TABS = {
-    "overview", "market", "orders", "customers", "accounts",
-    "products", "traffic", "interest", "search", "seo", "settings"
-}
-if not st.session_state.admin_logged_in:
-    url_tok = st.query_params.get("adm", "")
-    if url_tok and url_tok == get_admin_session_token():
-        st.session_state.admin_logged_in = True
-        url_tab = st.query_params.get("tab", "overview")
-        if url_tab in VALID_ADMIN_TABS:
-            st.session_state.admin_menu_key = url_tab
-
-def set_admin_tab(tab_key):
-    st.session_state.admin_menu_key = tab_key
-    st.query_params["tab"] = tab_key
-    st.session_state.scroll_to_top = True
+if "lang_mode" not in st.session_state:
+    st.session_state.lang_mode = "BN"
+if "sel_box_type" not in st.session_state:
+    st.session_state.sel_box_type = "Tuck End Box (সুইডিশ বোর্ড স্ট্যান্ডার্ড)"
+if "sel_material" not in st.session_state:
+    st.session_state.sel_material = "300 GSM Swedish Board (Best Seller)"
+if "sel_finish" not in st.session_state:
+    st.session_state.sel_finish = "Glossy Lamination (গ্লসি ফিনিশ)"
+if "sel_printing" not in st.session_state:
+    st.session_state.sel_printing = "4 Color (CMYK Full Print)"
+if "sel_dims" not in st.session_state:
+    st.session_state.sel_dims = (6.0, 4.0, 2.5)
+if "active_sample" not in st.session_state:
+    st.session_state.active_sample = "300 GSM Swedish Tuck Box"
+if "customizer_ver" not in st.session_state:
+    st.session_state.customizer_ver = 0
+if "admin_logged_in" not in st.session_state:
+    st.session_state.admin_logged_in = False
+if "cust_user" not in st.session_state:
+    st.session_state.cust_user = None
+if "show_cust_panel" not in st.session_state:
+    st.session_state.show_cust_panel = False
+if "admin_menu_key" not in st.session_state:
+    st.session_state.admin_menu_key = "overview"
 
 def tr(bn_text, en_text):
     return en_text if st.session_state.get("lang_mode") == "EN" else bn_text
@@ -934,7 +963,8 @@ div.stButton > button, div[data-testid="stFormSubmitButton"] > button {
     width: 100%;
 }
 
-div[data-testid="stButton"] > button[kind="primary"] {
+div[data-testid="stButton"] > button[kind="primary"],
+div[data-testid="stPopover"] > button {
     background: rgba(30, 41, 59, 0.72) !important;
     color: #f8fafc !important;
     border: 1px solid rgba(148, 163, 184, 0.28) !important;
@@ -950,12 +980,14 @@ div[data-testid="stButton"] > button[kind="primary"] {
     width: 100% !important;
     transition: all 0.22s ease !important;
 }
-div[data-testid="stButton"] > button[kind="primary"]:hover {
+div[data-testid="stButton"] > button[kind="primary"]:hover,
+div[data-testid="stPopover"] > button:hover {
     border-color: #ec4899 !important;
     background: rgba(37, 99, 235, 0.24) !important;
     transform: translateY(-1px) !important;
 }
 
+/* পিসি এবং মোবাইল দুইটাতেই ওপরের বাটনগুলোকে একদম মাঝখানে পাশাপাশি রাখা */
 div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) {
     display: flex !important;
     flex-direction: row !important;
@@ -975,6 +1007,7 @@ div[data-testid="stHorizontalBlock"]:has(button[kind="primary"]) > div[data-test
     min-width: fit-content !important;
 }
 
+/* ================= MOBILE RESPONSIVE FIX ================= */
 @media (max-width: 768px) {
     .block-container {
         padding-top: 0.4rem !important;
@@ -1066,7 +1099,7 @@ ADMIN_MENU_LIST = [
 ]
 
 # ==========================================================
-# ৪. CLEAN FLAT HEADER (TOP ANCHOR + RESPONSIVE LOGO)
+# ৪. CLEAN FLAT HEADER (RESPONSIVE FLEX LOGO FOR PC & MOBILE)
 # ==========================================================
 BRAND_ICON_SVG = (
     '<svg viewBox="108 20 284 310" xmlns="http://www.w3.org/2000/svg" '
@@ -1113,7 +1146,7 @@ BRAND_X_SVG = (
 )
 
 st.markdown(
-    f'<div id="top-of-app" class="clean-hero-wrap">'
+    f'<div class="clean-hero-wrap">'
     f'<div style="display:inline-flex; align-items:center; justify-content:center; gap:10px; margin-bottom:6px;">'
     f'{BRAND_ICON_SVG}'
     f'<span style="font-family:\'Inter\', sans-serif; font-weight:900; font-size:clamp(2rem, 3.8vw, 2.85rem); '
@@ -1155,7 +1188,15 @@ if not st.session_state.admin_logged_in:
 
     st.markdown(f'<div style="margin-top:6px;">{social_pills_html}</div>', unsafe_allow_html=True)
 else:
-    sp_l, nav_l, nav_e, sp_r = st.columns([2.2, 1.3, 1.3, 2.2], gap="small")
+    sp_l, nav_m, nav_l, nav_e, sp_r = st.columns([1.8, 1.2, 1.2, 1.2, 1.8], gap="small")
+    with nav_m:
+        with st.popover(tr("মেনু", "Menu"), use_container_width=True):
+            for m_key, m_lbl in ADMIN_MENU_LIST:
+                if st.button(m_lbl, key=f"adm_nav_{m_key}", type="primary", use_container_width=True):
+                    st.session_state.admin_menu_key = m_key
+                    st.session_state.scroll_to_top = True
+                    st.rerun()
+
     with nav_l:
         if st.button("বাং | ENG", key="top_lang_toggle_adm_btn", type="primary"):
             st.session_state.lang_mode = "EN" if st.session_state.lang_mode == "BN" else "BN"
@@ -1164,19 +1205,17 @@ else:
     with nav_e:
         if st.button(tr("লগআউট", "Exit"), key="top_adm_exit_btn", type="primary"):
             st.session_state.admin_logged_in = False
-            st.query_params.clear()
             st.session_state.scroll_to_top = True
             st.rerun()
 
     st.markdown(f'<div style="margin-top:6px;">{social_pills_html}</div>', unsafe_allow_html=True)
 
 # ==========================================================
-# FRAGMENT: ZERO-LAG BOX CUSTOMIZER & LIVE PRICING ENGINE
+# FRAGMENT: ZERO-LAG BOX CUSTOMIZER (EXACT SAME UI)
 # ==========================================================
 @fragment_decorator
 def render_customizer_section():
     ver = st.session_state.customizer_ver
-    st.markdown('<div id="customizer-section"></div>', unsafe_allow_html=True)
     left_col, right_col = st.columns([1.25, 1], gap="large")
 
     with left_col:
@@ -1190,58 +1229,34 @@ def render_customizer_section():
         with tab1:
             b_idx = box_options.index(st.session_state.sel_box_type) if st.session_state.sel_box_type in box_options else 0
             m_idx = mat_options.index(st.session_state.sel_material) if st.session_state.sel_material in mat_options else 0
-            box_type = st.selectbox(
-                tr("বক্সের ধরন (Box Style)", "Box Style"),
-                box_options, index=b_idx, format_func=fmt_opt, key=f"cz_box_{ver}"
-            )
-            material = st.selectbox(
-                tr("ম্যাটেরিয়াল (Board / Flute / Duplex / Corrugated)", "Material (Board / Flute / Duplex / Corrugated)"),
-                mat_options, index=m_idx, format_func=fmt_opt, key=f"cz_mat_{ver}"
-            )
+            box_type = st.selectbox(tr("বক্সের ধরন (Box Style)", "Box Style"), box_options, index=b_idx, format_func=fmt_opt, key=f"cz_box_{ver}")
+            material = st.selectbox(tr("ম্যাটেরিয়াল (Board / Flute / Duplex / Corrugated)", "Material (Board / Flute / Duplex / Corrugated)"), mat_options, index=m_idx, format_func=fmt_opt, key=f"cz_mat_{ver}")
             c1, c2, c3 = st.columns(3)
-            length = c1.number_input(
-                tr("দৈর্ঘ্য (Length)", "Length (Inches)"),
-                min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[0]), step=0.5, key=f"cz_l_{ver}"
-            )
-            width = c2.number_input(
-                tr("প্রস্থ (Width)", "Width (Inches)"),
-                min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[1]), step=0.5, key=f"cz_w_{ver}"
-            )
-            height = c3.number_input(
-                tr("উচ্চতা (Height)", "Height (Inches)"),
-                min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[2]), step=0.5, key=f"cz_h_{ver}"
-            )
+            length = c1.number_input(tr("দৈর্ঘ্য (Length)", "Length (Inches)"), min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[0]), step=0.5, key=f"cz_l_{ver}")
+            width = c2.number_input(tr("প্রস্থ (Width)", "Width (Inches)"), min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[1]), step=0.5, key=f"cz_w_{ver}")
+            height = c3.number_input(tr("উচ্চতা (Height)", "Height (Inches)"), min_value=1.0, max_value=40.0, value=float(st.session_state.sel_dims[2]), step=0.5, key=f"cz_h_{ver}")
 
         with tab2:
             f_idx = finish_options.index(st.session_state.sel_finish) if st.session_state.sel_finish in finish_options else 0
             p_idx = print_options.index(st.session_state.sel_printing) if st.session_state.sel_printing in print_options else 0
             f_col1, f_col2 = st.columns(2)
-            finish = f_col1.selectbox(
-                tr("লেমিনেশন ফিনিশিং", "Lamination Finishing"),
-                finish_options, index=f_idx, format_func=fmt_opt, key=f"cz_fin_{ver}"
-            )
-            printing = f_col2.selectbox(
-                tr("প্রিন্টিং মোড", "Printing Mode"),
-                print_options, index=p_idx, format_func=fmt_opt, key=f"cz_prt_{ver}"
-            )
-            quantity = st.slider(
-                tr("অর্ডারের পরিমাণ (Quantity - Pcs)", "Order Quantity (Pcs)"),
-                min_value=100, max_value=20000, value=500, step=100, key="cz_qty"
-            )
+            finish = f_col1.selectbox(tr("লেমিনেশন ফিনিশিং", "Lamination Finishing"), finish_options, index=f_idx, format_func=fmt_opt, key=f"cz_fin_{ver}")
+            printing = f_col2.selectbox(tr("প্রিন্টিং মোড", "Printing Mode"), print_options, index=p_idx, format_func=fmt_opt, key=f"cz_prt_{ver}")
+            quantity = st.slider(tr("অর্ডারের পরিমাণ (Quantity - Pcs)", "Order Quantity (Pcs)"), min_value=100, max_value=20000, value=500, step=100, key="cz_qty")
 
         st.markdown(tr("#### ৩. কাস্টমার তথ্য, ডিজাইন পরিবর্তন ও ফাইল আপলোড", "#### 3. Customer Info, Design Options & File Upload"))
         default_name = st.session_state.cust_user["name"] if st.session_state.cust_user else ""
         default_phone = st.session_state.cust_user["phone"] if st.session_state.cust_user else ""
 
         fc1, fc2 = st.columns(2)
-        cust_phone = fc1.text_input(tr("মোবাইল নম্বর *", "Mobile Number *"), value=default_phone, placeholder="01XXXXXXXXX", key="ord_phone")
+        cust_phone = fc1.text_input(tr("মোবাইল নম্বর *", "Mobile Number *"), value=default_phone, placeholder="01XXXXXXXXX")
         live_old_record = st.session_state.cust_user or check_returning_customer(cust_phone)
         is_returning_client = bool(live_old_record and live_old_record.get("order_count", 0) > 0)
 
         if live_old_record and not default_name:
             default_name = live_old_record["name"]
 
-        cust_name = fc2.text_input(tr("আপনার নাম / ব্র্যান্ডের নাম *", "Your Name / Brand Name *"), value=default_name, key="ord_name")
+        cust_name = fc2.text_input(tr("আপনার নাম / ব্র্যান্ডের নাম *", "Your Name / Brand Name *"), value=default_name)
 
         current_dim_str1 = f"{length}x{width}x{height}"
         current_dim_str2 = f"{int(length) if length.is_integer() else length}x{int(width) if width.is_integer() else width}x{int(height) if height.is_integer() else height}"
@@ -1275,8 +1290,7 @@ def render_customizer_section():
             rep_choice = st.radio(
                 tr("এবারের অর্ডারে কি আগের ডিজাইন ও সাইজই থাকছে, নাকি পরিবর্তন হবে?", "Are you repeating your previous size and design, or making changes?"),
                 [opt_exact, opt_same_sz, opt_new_all],
-                index=0 if is_same_size else 2,
-                key="ord_rep_choice"
+                index=0 if is_same_size else 2
             )
 
             if rep_choice == opt_exact:
@@ -1289,7 +1303,17 @@ def render_customizer_section():
                 repeat_mode = "new_size_new_design"
                 discount_reason = tr("নতুন সাইজ ও ডিজাইন (ডাই ও প্লেট চার্জ যুক্ত), ৩% মেম্বার লয়্যালটি ছাড়", "New Size & Design (Die & Plate Added) + 3% Loyalty Discount")
 
-        # কস্টিং হিসাব
+        design_upload = st.file_uploader(
+            tr("আপনার বক্সের ডিজাইন / নতুন লোগো ফাইল যুক্ত করুন (.pdf, .ai, .psd, .png, .jpg, .zip)", "Upload Your Box Design / Artwork File (.pdf, .ai, .psd, .png, .jpg, .zip)"),
+            type=["pdf", "ai", "eps", "psd", "png", "jpg", "jpeg", "zip"]
+        )
+
+        req_opt1 = tr("অর্ডার কনফার্ম (Order)", "Confirm Order")
+        req_opt2 = tr("খোলা কোটেশন (Price Quotation Only)", "Price Quotation Only")
+        req_type = st.radio(tr("রিকোয়েস্টের ধরন:", "Request Type:"), [req_opt1, req_opt2], horizontal=True)
+        advance_pay = st.number_input(tr("অ্যাডভান্স পেমেন্ট (যদি থাকে - BDT)", "Advance Payment (If any - BDT)"), min_value=0.0, value=0.0, step=500.0)
+        cust_notes = st.text_area(tr("কাস্টম রিকোয়ারমেন্ট বা ডিজাইন পরিবর্তনের নির্দেশনা (ঐচ্ছিক)", "Custom Requirements or Design Instructions (Optional)"), height=70)
+
         surface_area = 2 * ((length * width) + (length * height) + (width * height)) * wastage_allowance_val
         effective_mat_rate = mat_dict.get(material, 0.045) * board_market_mult
         effective_lam_rate = finish_dict.get(finish, 0.015) * lam_market_mult
@@ -1338,38 +1362,27 @@ def render_customizer_section():
 
         estimated_profit = round(total_selling_price - total_prod_cost, 2)
 
-        with st.form("order_submit_form", clear_on_submit=False):
-            design_upload = st.file_uploader(
-                tr("আপনার বক্সের ডিজাইন / নতুন লোগো ফাইল যুক্ত করুন (.pdf, .ai, .psd, .png, .jpg, .zip)", "Upload Your Box Design / Artwork File (.pdf, .ai, .psd, .png, .jpg, .zip)"),
-                type=["pdf", "ai", "eps", "psd", "png", "jpg", "jpeg", "zip"]
-            )
-            req_opt1 = tr("অর্ডার কনফার্ম (Order)", "Confirm Order")
-            req_opt2 = tr("খোলা কোটেশন (Price Quotation Only)", "Price Quotation Only")
-            req_type = st.radio(tr("রিকোয়েস্টের ধরন:", "Request Type:"), [req_opt1, req_opt2], horizontal=True)
-            advance_pay = st.number_input(tr("অ্যাডভান্স পেমেন্ট (যদি থাকে - BDT)", "Advance Payment (If any - BDT)"), min_value=0.0, value=0.0, step=500.0)
-            cust_notes = st.text_area(tr("কাস্টম রিকোয়ারমেন্ট বা ডিজাইন পরিবর্তনের নির্দেশনা (ঐচ্ছিক)", "Custom Requirements or Design Instructions (Optional)"), height=70)
+        if st.button(tr("অর্ডার ও ফাইল সাবমিট করুন", "Submit Order & Artwork")):
+            if not cust_name.strip() or not cust_phone.strip():
+                st.error(tr("অনুগ্রহ করে আপনার নাম এবং মোবাইল নম্বর দিন।", "Please enter your name and mobile number."))
+            else:
+                order_id = f"PX-{datetime.now().strftime('%m%d%H%M%S')}"
+                status_val = "Quotation" if req_type == req_opt2 else "Pending"
+                due_val = max(0.0, total_selling_price - advance_pay)
 
-            submitted = st.form_submit_button(tr("অর্ডার ও ফাইল সাবমিট করুন", "Submit Order & Artwork"))
-            if submitted:
-                if not cust_name.strip() or not cust_phone.strip():
-                    st.error(tr("অনুগ্রহ করে আপনার নাম এবং মোবাইল নম্বর দিন।", "Please enter your name and mobile number."))
-                else:
-                    order_id = f"PX-{datetime.now().strftime('%m%d%H%M%S')}"
-                    status_val = "Quotation" if req_type == req_opt2 else "Pending"
-                    due_val = max(0.0, total_selling_price - advance_pay)
+                saved_design_name = "No File"
+                if design_upload is not None:
+                    saved_design_name = f"{order_id}_{design_upload.name}"
+                    save_f_path = os.path.join("customer_files", saved_design_name)
+                    with open(save_f_path, "wb") as f:
+                        f.write(design_upload.getbuffer())
 
-                    saved_design_name = "No File"
-                    if design_upload is not None:
-                        saved_design_name = f"{order_id}_{design_upload.name}"
-                        save_f_path = os.path.join("customer_files", saved_design_name)
-                        with open(save_f_path, "wb") as f:
-                            f.write(design_upload.getbuffer())
+                final_notes = f"[{discount_reason or 'New Order'}] {cust_notes}".strip()
 
-                    final_notes = f"[{discount_reason or 'New Order'}] {cust_notes}".strip()
-
-                    conn = get_conn()
-                    c = conn.cursor()
-                    c.execute(
+                conn = get_conn()
+                c = conn.cursor()
+                stmts = [
+                    (
                         "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             order_id, datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -1379,25 +1392,31 @@ def render_customizer_section():
                             discount_saved, advance_pay, due_val, total_prod_cost,
                             estimated_profit, saved_design_name, final_notes, status_val
                         )
-                    )
-                    c.execute(
+                    ),
+                    (
                         "INSERT OR IGNORE INTO customers VALUES (?, ?, '1234', ?, 0)",
                         (cust_phone.strip(), cust_name.strip(), datetime.now().strftime("%Y-%m-%d"))
                     )
-                    if status_val != "Quotation":
-                        c.execute(
-                            "UPDATE customers SET total_orders = total_orders + 1 WHERE phone=?",
-                            (cust_phone.strip(),)
-                        )
-                    conn.commit()
-                    conn.close()
-                    get_orders_df.clear()
-                    get_customers_df.clear()
-                    check_returning_customer.clear()
-                    st.success(tr(
-                        f"অর্ডার সফলভাবে সম্পন্ন হয়েছে! আপনার ট্র্যাকিং আইডি: **{order_id}**",
-                        f"Order submitted successfully! Your Tracking ID: **{order_id}**"
+                ]
+                if status_val != "Quotation":
+                    stmts.append((
+                        "UPDATE customers SET total_orders = total_orders + 1 WHERE phone=?",
+                        (cust_phone.strip(),)
                     ))
+                if isinstance(c, TursoCursor):
+                    c.execute_batch(stmts)
+                else:
+                    for sql_s, prm_s in stmts:
+                        c.execute(sql_s, prm_s)
+                    conn.commit()
+                conn.close()
+                get_orders_df.clear()
+                get_customers_df.clear()
+                check_returning_customer.clear()
+                st.success(tr(
+                    f"অর্ডার সফলভাবে সম্পন্ন হয়েছে! আপনার ট্র্যাকিং আইডি: **{order_id}**",
+                    f"Order submitted successfully! Your Tracking ID: **{order_id}**"
+                ))
 
     with right_col:
         discount_html = ""
@@ -1485,70 +1504,67 @@ if not st.session_state.admin_logged_in:
                 tr("পাসওয়ার্ড ভুলে গেছেন?", "Forgot Password?")
             ])
             with auth_tab1:
-                with st.form("cust_login_form"):
-                    l_c1, l_c2 = st.columns(2)
-                    l_phone = l_c1.text_input(tr("মোবাইল নম্বর", "Mobile Number"), placeholder="01XXXXXXXXX")
-                    l_pass = l_c2.text_input(tr("পাসওয়ার্ড", "Password"), type="password", autocomplete="current-password")
-                    if st.form_submit_button(tr("লগইন করুন", "Login")):
-                        conn = get_conn()
-                        c = conn.cursor()
-                        c.execute("SELECT name FROM customers WHERE phone=? AND password=?", (l_phone.strip(), l_pass.strip()))
-                        r = c.fetchone()
-                        conn.close()
-                        if r:
-                            rec = check_returning_customer(l_phone.strip())
-                            st.session_state.cust_user = rec if rec else {
-                                "name": r[0], "phone": l_phone.strip(),
-                                "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
-                            }
-                            st.rerun()
-                        else:
-                            st.error(tr("মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।", "Invalid mobile number or password."))
+                l_c1, l_c2 = st.columns(2)
+                l_phone = l_c1.text_input(tr("মোবাইল নম্বর", "Mobile Number"), placeholder="01XXXXXXXXX", key="lp")
+                l_pass = l_c2.text_input(tr("পাসওয়ার্ড", "Password"), type="password", autocomplete="current-password", key="lps")
+                if st.button(tr("লগইন করুন", "Login"), key="lbtn"):
+                    conn = get_conn()
+                    c = conn.cursor()
+                    c.execute("SELECT name FROM customers WHERE phone=? AND password=?", (l_phone.strip(), l_pass.strip()))
+                    r = c.fetchone()
+                    conn.close()
+                    if r:
+                        rec = check_returning_customer(l_phone.strip())
+                        st.session_state.cust_user = rec if rec else {
+                            "name": r[0], "phone": l_phone.strip(),
+                            "order_count": 0, "total_billed": 0.0, "total_paid": 0.0, "total_due": 0.0, "prev_dims": []
+                        }
+                        st.rerun()
+                    else:
+                        st.error(tr("মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।", "Invalid mobile number or password."))
 
             with auth_tab2:
-                with st.form("cust_reg_form"):
-                    r_c1, r_c2, r_c3 = st.columns(3)
-                    r_name = r_c1.text_input(tr("আপনার নাম / ব্র্যান্ডের নাম", "Your Name / Brand Name"))
-                    r_phone = r_c2.text_input(tr("মোবাইল নম্বর", "Mobile Number"))
-                    r_pass = r_c3.text_input(tr("পাসওয়ার্ড সেট করুন", "Set Password"), type="password")
-                    if st.form_submit_button(tr("অ্যাকাউন্ট তৈরি করুন", "Create Account")):
-                        if r_name.strip() and r_phone.strip() and r_pass.strip():
-                            conn = get_conn()
-                            c = conn.cursor()
-                            c.execute(
-                                "INSERT OR REPLACE INTO customers VALUES (?, ?, ?, ?, 0)",
-                                (r_phone.strip(), r_name.strip(), r_pass.strip(), datetime.now().strftime("%Y-%m-%d"))
-                            )
-                            conn.commit()
-                            conn.close()
-                            get_customers_df.clear()
-                            check_returning_customer.clear()
-                            st.session_state.cust_user = check_returning_customer(r_phone.strip())
-                            st.rerun()
-                        else:
-                            st.warning(tr("সবগুলো ঘর পূরণ করুন।", "Please fill in all fields."))
+                r_c1, r_c2, r_c3 = st.columns(3)
+                r_name = r_c1.text_input(tr("আপনার নাম / ব্র্যান্ডের নাম", "Your Name / Brand Name"), key="rn")
+                r_phone = r_c2.text_input(tr("মোবাইল নম্বর", "Mobile Number"), key="rp")
+                r_pass = r_c3.text_input(tr("পাসওয়ার্ড সেট করুন", "Set Password"), type="password", key="rps")
+                if st.button(tr("অ্যাকাউন্ট তৈরি করুন", "Create Account"), key="rbtn"):
+                    if r_name.strip() and r_phone.strip() and r_pass.strip():
+                        conn = get_conn()
+                        c = conn.cursor()
+                        c.execute(
+                            "INSERT OR REPLACE INTO customers VALUES (?, ?, ?, ?, 0)",
+                            (r_phone.strip(), r_name.strip(), r_pass.strip(), datetime.now().strftime("%Y-%m-%d"))
+                        )
+                        conn.commit()
+                        conn.close()
+                        get_customers_df.clear()
+                        check_returning_customer.clear()
+                        st.session_state.cust_user = check_returning_customer(r_phone.strip())
+                        st.rerun()
+                    else:
+                        st.warning(tr("সবগুলো ঘর পূরণ করুন।", "Please fill in all fields."))
 
             with auth_tab3:
-                with st.form("cust_fp_form"):
-                    fp_c1, fp_c2 = st.columns(2)
-                    fp_phone = fp_c1.text_input(tr("আপনার রেজিস্টার্ড মোবাইল নম্বর", "Your Registered Mobile Number"))
-                    fp_new_pass = fp_c2.text_input(tr("নতুন পাসওয়ার্ড সেট করুন", "Set New Password"), type="password")
-                    if st.form_submit_button(tr("পাসওয়ার্ড রিসেট করুন", "Reset Password")):
-                        if fp_phone.strip() and len(fp_new_pass.strip()) >= 3:
-                            conn = get_conn()
-                            c = conn.cursor()
-                            c.execute("SELECT name FROM customers WHERE phone=?", (fp_phone.strip(),))
-                            row = c.fetchone()
-                            if row:
-                                c.execute("UPDATE customers SET password=? WHERE phone=?", (fp_new_pass.strip(), fp_phone.strip()))
-                                conn.commit()
-                                get_customers_df.clear()
-                                st.success(tr("পাসওয়ার্ড সফলভাবে রিসেট হয়েছে! এখন মেম্বার লগইন ট্যাব থেকে লগইন করুন।", "Password reset successfully! Please login from the Member Login tab."))
-                            else:
-                                st.error(tr("এই মোবাইল নম্বরে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", "No account found with this mobile number."))
-                            conn.close()
+                fp_c1, fp_c2 = st.columns(2)
+                fp_phone = fp_c1.text_input(tr("আপনার রেজিস্টার্ড মোবাইল নম্বর", "Your Registered Mobile Number"), key="fpp")
+                fp_new_pass = fp_c2.text_input(tr("নতুন পাসওয়ার্ড সেট করুন", "Set New Password"), type="password", key="fpnp")
+                if st.button(tr("পাসওয়ার্ড রিসেট করুন", "Reset Password"), key="fpbtn"):
+                    if fp_phone.strip() and len(fp_new_pass.strip()) >= 3:
+                        conn = get_conn()
+                        c = conn.cursor()
+                        c.execute("SELECT name FROM customers WHERE phone=?", (fp_phone.strip(),))
+                        row = c.fetchone()
+                        if row:
+                            c.execute("UPDATE customers SET password=? WHERE phone=?", (fp_new_pass.strip(), fp_phone.strip()))
+                            conn.commit()
+                            get_customers_df.clear()
+                            st.success(tr("পাসওয়ার্ড সফলভাবে রিসেট হয়েছে! এখন মেম্বার লগইন ট্যাব থেকে লগইন করুন।", "Password reset successfully! Please login from the Member Login tab."))
                         else:
-                            st.warning(tr("মোবাইল নম্বর এবং অন্তত ৩ অক্ষরের নতুন পাসওয়ার্ড দিন।", "Enter mobile number and a password of at least 3 characters."))
+                            st.error(tr("এই মোবাইল নম্বরে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", "No account found with this mobile number."))
+                        conn.close()
+                    else:
+                        st.warning(tr("মোবাইল নম্বর এবং অন্তত ৩ অক্ষরের নতুন পাসওয়ার্ড দিন।", "Enter mobile number and a password of at least 3 characters."))
             st.markdown('</div>', unsafe_allow_html=True)
 
     st.markdown(tr("### ১. রিয়েল প্রোডাক্ট স্যাম্পল গ্যালারি (Click to Customize)", "### 1. Real Product Sample Gallery (Click to Customize)"))
@@ -1573,8 +1589,7 @@ if not st.session_state.admin_logged_in:
                     unsafe_allow_html=True
                 )
                 if st.button("Select & Customize", key=f"cbtn_{item['id']}"):
-                    cur_clk = int(get_stat("order_clicks", "203")) + 1
-                    log_sample_click_async(item["id"], cur_clk)
+                    log_sample_click_async(item["id"], int(get_stat("order_clicks", "203")) + 1)
 
                     st.session_state.sel_box_type = item["box_type"] if item["box_type"] in box_options else box_options[0]
                     st.session_state.sel_material = item["material"] if item["material"] in mat_options else mat_options[0]
@@ -1583,42 +1598,19 @@ if not st.session_state.admin_logged_in:
                     st.session_state.sel_dims = (float(item["length"]), float(item["width"]), float(item["height"]))
                     st.session_state.active_sample = item["title"]
                     st.session_state.customizer_ver += 1
-                    st.session_state.scroll_to_customizer = True
                     st.rerun()
 
     st.markdown("<hr style='margin:24px 0; border-color:rgba(255,255,255,0.1);'>", unsafe_allow_html=True)
     render_customizer_section()
 
 # ==========================================================
-# PART B: ADMIN BACKEND (REFRESH-PERSISTENT + FAST)
+# PART B: ADMIN BACKEND
 # ==========================================================
 else:
-    menu_keys = [k for k, _ in ADMIN_MENU_LIST]
-    menu_map = dict(ADMIN_MENU_LIST)
-    cur_idx = menu_keys.index(st.session_state.admin_menu_key) if st.session_state.admin_menu_key in menu_keys else 0
-
-    m_col1, m_col2 = st.columns([1.8, 1.4], gap="medium")
-    with m_col1:
-        st.markdown(
-            f"<div style='margin-top:12px; font-size:1.2rem; font-weight:800; color:#f8fafc;'>"
-            f"packxebec ERP &nbsp;•&nbsp; <span style='color:#60a5fa;'>{menu_map.get(st.session_state.admin_menu_key, '')}</span>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-    with m_col2:
-        selected_menu = st.selectbox(
-            tr("মডিউল সিলেক্ট করুন (ERP Menu)", "Select ERP Module"),
-            menu_keys,
-            index=cur_idx,
-            format_func=lambda k: menu_map.get(k, k),
-            key="admin_menu_selector",
-            label_visibility="collapsed"
-        )
-        if selected_menu != st.session_state.admin_menu_key:
-            set_admin_tab(selected_menu)
-            st.rerun()
-
     admin_key = st.session_state.admin_menu_key
+    cur_menu_lbl = dict(ADMIN_MENU_LIST).get(admin_key, "")
+    st.markdown(f"<div style='margin-top:8px; margin-bottom:14px; font-size:1.2rem; font-weight:800; color:#f8fafc;'>packxebec ERP &nbsp;•&nbsp; <span style='color:#60a5fa;'>{cur_menu_lbl}</span></div>", unsafe_allow_html=True)
+
     orders_df = get_orders_df()
     catalog_df = get_catalog_df()
 
@@ -1657,7 +1649,8 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_due"):
-                set_admin_tab("accounts")
+                st.session_state.admin_menu_key = "accounts"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
         with r1_c2:
@@ -1670,7 +1663,8 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("হিসাব দেখুন →", "Open Accounts →"), key="ov_btn_col"):
-                set_admin_tab("accounts")
+                st.session_state.admin_menu_key = "accounts"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
         with r1_c3:
@@ -1686,7 +1680,8 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("অর্ডার দেখুন →", "Open Orders →"), key="ov_btn_ord"):
-                set_admin_tab("orders")
+                st.session_state.admin_menu_key = "orders"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
         st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
@@ -1704,7 +1699,8 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("ট্রাফিক দেখুন →", "Open Traffic →"), key="ov_btn_trf"):
-                set_admin_tab("traffic")
+                st.session_state.admin_menu_key = "traffic"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
         with r2_c2:
@@ -1719,7 +1715,8 @@ else:
                 f'</div>', unsafe_allow_html=True
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int1"):
-                set_admin_tab("interest")
+                st.session_state.admin_menu_key = "interest"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
         with r2_c3:
@@ -1733,7 +1730,8 @@ else:
                 f'</div></div>', unsafe_allow_html=True
             )
             if st.button(tr("আগ্রহ দেখুন →", "Open Interest →"), key="ov_btn_int2"):
-                set_admin_tab("interest")
+                st.session_state.admin_menu_key = "interest"
+                st.session_state.scroll_to_top = True
                 st.rerun()
 
     elif admin_key == "market":
@@ -1762,6 +1760,7 @@ else:
                 ["material", "finish", "printing", "box_type"],
                 format_func=lambda x: cat_labels.get(x, x)
             )
+
             sub_df = all_opts_df[all_opts_df["category"] == sel_cat_filter].copy()
 
             if sel_cat_filter in ["material", "finish"]:
@@ -1771,9 +1770,9 @@ else:
 
             st.dataframe(sub_df, use_container_width=True, hide_index=True)
 
+            ed_c1, ed_c2, ed_c3 = st.columns([1.6, 1, 1])
             opt_list = sub_df["option_name"].tolist()
             if opt_list:
-                ed_c1, ed_c2, ed_c3 = st.columns([1.6, 1, 1])
                 sel_item_name = ed_c1.selectbox(tr("উপকরণ / আইটেম সিলেক্ট করুন:", "Select Item to Update:"), opt_list)
                 cur_rate_val = float(sub_df[sub_df["option_name"] == sel_item_name]["rate"].iloc[0])
 
@@ -1845,25 +1844,15 @@ else:
                 new_mbulk = mc5.number_input(tr("মার্জিন ৩০০০+ পিস (%)", "Margin 3k+ Pcs (%)"), min_value=1.0, max_value=200.0, value=margin_b3k, step=1.0)
 
                 if st.form_submit_button(tr("বাজার দর ও মার্জিন সেটিংস আপডেট করুন", "Apply Global Market & Margin Settings")):
-                    conn = get_conn()
-                    c = conn.cursor()
-                    updates = [
-                        ("board_market_adj_pct", str(new_board_pct)),
-                        ("lam_market_adj_pct", str(new_lam_pct)),
-                        ("base_making_cost", str(new_base_mk)),
-                        ("wastage_Allowance", str(new_waste)),
-                        ("margin_under_1k", str(new_m1k)),
-                        ("margin_under_3k", str(new_m3k)),
-                        ("margin_bulk_3k", str(new_mbulk))
-                    ]
-                    if isinstance(c, TursoCursor):
-                        c.execute_batch([("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", u) for u in updates])
-                    else:
-                        for u in updates:
-                            c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", u)
-                        conn.commit()
-                    conn.close()
-                    get_all_stats_cached.clear()
+                    set_stats_batch([
+                        ("board_market_adj_pct", new_board_pct),
+                        ("lam_market_adj_pct", new_lam_pct),
+                        ("base_making_cost", new_base_mk),
+                        ("wastage_Allowance", new_waste),
+                        ("margin_under_1k", new_m1k),
+                        ("margin_under_3k", new_m3k),
+                        ("margin_bulk_3k", new_mbulk)
+                    ])
                     st.success(tr("গ্লোবাল বাজার দর এবং প্রফিট মার্জিন সফলভাবে আপডেট হয়েছে!", "Global market rates and margins updated!"))
                     st.rerun()
 
@@ -1892,23 +1881,24 @@ else:
             st.info(tr("এখনো কোনো অর্ডার নেই।", "No orders found yet."))
         else:
             st.dataframe(orders_df, use_container_width=True)
-            with st.form("ord_status_form"):
-                c1, c2 = st.columns(2)
-                sel_ord = c1.selectbox(tr("Order ID সিলেক্ট করুন", "Select Order ID"), orders_df["order_id"].tolist())
-                new_st = c2.selectbox(tr("নতুন স্ট্যাটাস", "New Status"), [
-                    "Pending", "Quotation", "In Printing",
-                    "Glossy/Matte Lamination", "Die-Cutting", "Ready", "Delivered"
-                ])
-                if st.form_submit_button(tr("স্ট্যাটাস আপডেট করুন", "Update Status")):
-                    conn = get_conn()
-                    c = conn.cursor()
-                    c.execute("UPDATE orders SET status=? WHERE order_id=?", (new_st, sel_ord))
-                    conn.commit()
-                    conn.close()
-                    get_orders_df.clear()
-                    check_returning_customer.clear()
-                    st.success(tr("স্ট্যাটাস আপডেট হয়েছে!", "Status updated!"))
-                    st.rerun()
+            c1, c2, c3 = st.columns(3)
+            sel_ord = c1.selectbox(tr("Order ID সিলেক্ট করুন", "Select Order ID"), orders_df["order_id"].tolist())
+            new_st = c2.selectbox(tr("নতুন স্ট্যাটাস", "New Status"), [
+                "Pending", "Quotation", "In Printing",
+                "Glossy/Matte Lamination", "Die-Cutting", "Ready", "Delivered"
+            ])
+            c3.write("")
+            c3.write("")
+            if c3.button(tr("স্ট্যাটাস আপডেট করুন", "Update Status")):
+                conn = get_conn()
+                c = conn.cursor()
+                c.execute("UPDATE orders SET status=? WHERE order_id=?", (new_st, sel_ord))
+                conn.commit()
+                conn.close()
+                get_orders_df.clear()
+                check_returning_customer.clear()
+                st.success(tr("স্ট্যাটাস আপডেট হয়েছে!", "Status updated!"))
+                st.rerun()
 
     elif admin_key == "customers":
         st.markdown(tr("### রেজিস্টার্ড কাস্টমার রেকর্ড ও পাসওয়ার্ড রিসেট", "### Registered Customers & Password Reset"))
@@ -1929,26 +1919,25 @@ else:
     elif admin_key == "accounts":
         st.markdown(tr("### হিসাব খাতা (মোট বাকি ও আদায় ম্যানেজার)", "### Accounts & Due Payment Manager"))
         if not orders_df.empty:
-            p_c1, p_c2 = st.columns(2)
+            p_c1, p_c2, p_c3 = st.columns(3)
             pay_ord = p_c1.selectbox(tr("Order ID সিলেক্ট করুন", "Select Order ID"), orders_df["order_id"].tolist())
             cur_row = orders_df[orders_df["order_id"] == pay_ord].iloc[0]
             p_c2.info(f"Client: **{cur_row['customer_name']}** | Total: ৳{cur_row['total_price']} | Due: **৳{cur_row['due_amount']}**")
-            with st.form("pay_upd_form"):
-                new_pay = st.number_input(tr("নতুন জমা টাকা (BDT)", "Updated Paid Amount (BDT)"), min_value=0.0, value=float(cur_row["paid_amount"]), step=500.0)
-                if st.form_submit_button(tr("পেমেন্ট আপডেট করুন", "Update Payment")):
-                    new_due = max(0.0, float(cur_row["total_price"]) - new_pay)
-                    conn = get_conn()
-                    c = conn.cursor()
-                    c.execute("UPDATE orders SET paid_amount=?, due_amount=? WHERE order_id=?", (new_pay, new_due, pay_ord))
-                    conn.commit()
-                    conn.close()
-                    get_orders_df.clear()
-                    check_returning_customer.clear()
-                    st.success(tr("পেমেন্ট আপডেট হয়েছে!", "Payment updated!"))
-                    st.rerun()
+            new_pay = p_c3.number_input(tr("নতুন জমা টাকা (BDT)", "Updated Paid Amount (BDT)"), min_value=0.0, value=float(cur_row["paid_amount"]), step=500.0)
+            if st.button(tr("পেমেন্ট আপডেট করুন", "Update Payment")):
+                new_due = max(0.0, float(cur_row["total_price"]) - new_pay)
+                conn = get_conn()
+                c = conn.cursor()
+                c.execute("UPDATE orders SET paid_amount=?, due_amount=? WHERE order_id=?", (new_pay, new_due, pay_ord))
+                conn.commit()
+                conn.close()
+                get_orders_df.clear()
+                check_returning_customer.clear()
+                st.success(tr("পেমেন্ট আপডেট হয়েছে!", "Payment updated!"))
+                st.rerun()
 
     elif admin_key == "products":
-        st.markdown(tr("### প্রোডাক্ট গ্যালারি ও ছবি আপলোডার (Auto-Compressed)", "### Product Gallery & Photo Uploader (Auto-Compressed)"))
+        st.markdown(tr("### প্রোডাক্ট গ্যালারি ও ছবি আপলোডার", "### Product Gallery & Photo Uploader"))
         col_add, col_edit = st.columns([1.1, 1], gap="large")
         with col_add:
             with st.form("cms_add_box"):
@@ -1988,31 +1977,27 @@ else:
         with col_edit:
             if not catalog_df.empty:
                 bmap = {f"{r['id']} - {fmt_opt(r['title'])}": r["id"] for _, r in catalog_df.iterrows()}
-                with st.form("cms_edit_photo_form"):
-                    sel_lbl = st.selectbox(tr("প্রোডাক্ট সিলেক্ট করুন:", "Select Product:"), list(bmap.keys()))
-                    sel_id = bmap[sel_lbl]
-                    rep_photo = st.file_uploader(tr("নতুন ছবি আপলোড করুন:", "Upload Replacement Photo:"), type=["jpg", "jpeg", "png", "webp"])
-                    ec1, ec2 = st.columns(2)
-                    do_upd = ec1.form_submit_button(tr("ছবিটি আপডেট করুন", "Update Photo"))
-                    do_del = ec2.form_submit_button(tr("প্রোডাক্ট ডিলিট করুন", "Delete Product"))
-                    if do_upd and rep_photo is not None:
-                        data_uri = compress_image_to_data_uri(rep_photo)
-                        conn = get_conn()
-                        c = conn.cursor()
-                        c.execute("UPDATE catalog SET img_path=? WHERE id=?", (data_uri, sel_id))
-                        conn.commit()
-                        conn.close()
-                        get_catalog_df.clear()
-                        st.success(tr("ছবি পরিবর্তন হয়েছে!", "Photo updated!"))
-                        st.rerun()
-                    if do_del:
-                        conn = get_conn()
-                        c = conn.cursor()
-                        c.execute("DELETE FROM catalog WHERE id=?", (sel_id,))
-                        conn.commit()
-                        conn.close()
-                        get_catalog_df.clear()
-                        st.rerun()
+                sel_lbl = st.selectbox(tr("প্রোডাক্ট সিলেক্ট করুন:", "Select Product:"), list(bmap.keys()))
+                sel_id = bmap[sel_lbl]
+                rep_photo = st.file_uploader(tr("নতুন ছবি আপলোড করুন:", "Upload Replacement Photo:"), type=["jpg", "jpeg", "png", "webp"], key="rep_up")
+                if st.button(tr("ছবিটি আপডেট করুন", "Update Photo")) and rep_photo is not None:
+                    data_uri = compress_image_to_data_uri(rep_photo)
+                    conn = get_conn()
+                    c = conn.cursor()
+                    c.execute("UPDATE catalog SET img_path=? WHERE id=?", (data_uri, sel_id))
+                    conn.commit()
+                    conn.close()
+                    get_catalog_df.clear()
+                    st.success(tr("ছবি পরিবর্তন হয়েছে!", "Photo updated!"))
+                    st.rerun()
+                if st.button(tr("এই প্রোডাক্টটি ডিলিট করুন", "Delete This Product")):
+                    conn = get_conn()
+                    c = conn.cursor()
+                    c.execute("DELETE FROM catalog WHERE id=?", (sel_id,))
+                    conn.commit()
+                    conn.close()
+                    get_catalog_df.clear()
+                    st.rerun()
 
     elif admin_key == "traffic":
         with st.form("traffic_update"):
@@ -2020,9 +2005,11 @@ else:
             u_pvw = st.number_input(tr("পেজ ভিউ সংখ্যা", "Page Views"), value=int(page_vw))
             u_liv = st.number_input(tr("এখন লাইভ ইউজার", "Live Users Now"), value=int(live_usr))
             if st.form_submit_button(tr("ট্রাফিক ডাটা সেভ করুন", "Save Traffic Data")):
-                set_stat("today_visitors", u_vis, clear_cache=False)
-                set_stat("page_views", u_pvw, clear_cache=False)
-                set_stat("live_now", u_liv, clear_cache=True)
+                set_stats_batch([
+                    ("today_visitors", u_vis),
+                    ("page_views", u_pvw),
+                    ("live_now", u_liv)
+                ])
                 st.success(tr("ট্রাফিক ডাটা আপডেট হয়েছে!", "Traffic stats updated!"))
                 st.rerun()
 
@@ -2045,9 +2032,11 @@ else:
             s_keys = st.text_input("Target Keywords", value=get_stat("seo_keywords"))
             s_desc = st.text_area("Meta Description", value=get_stat("seo_desc"))
             if st.form_submit_button(tr("SEO সেটিংস সেভ করুন", "Save SEO Settings")):
-                set_stat("seo_title", s_title, clear_cache=False)
-                set_stat("seo_keywords", s_keys, clear_cache=False)
-                set_stat("seo_desc", s_desc, clear_cache=True)
+                set_stats_batch([
+                    ("seo_title", s_title),
+                    ("seo_keywords", s_keys),
+                    ("seo_desc", s_desc)
+                ])
                 st.success(tr("এসইও কনফিগারেশন সেভ হয়েছে!", "SEO configuration saved!"))
 
     elif admin_key == "settings":
@@ -2066,25 +2055,15 @@ else:
                 f_adr = st.text_area(tr("ফ্যাক্টরি ও অফিসের ঠিকানা", "Factory & Office Address"), value=fac_addr, height=70)
                 ord_clk = st.number_input(tr("মেসেঞ্জার/কল ট্যাপ কাউন্টার", "Customize/Call Tap Counter"), value=int(ord_clicks))
                 if st.form_submit_button(tr("তথ্য সেভ করুন", "Save Company Info")):
-                    conn = get_conn()
-                    c = conn.cursor()
-                    s_updates = [
+                    set_stats_batch([
                         ("enable_customer_login", "1" if toggle_login else "0"),
                         ("factory_phone", f_phn),
                         ("fb_page_url", f_fb),
                         ("fb_messenger_url", f_msg),
                         ("factory_email", f_eml),
                         ("factory_address", f_adr),
-                        ("order_clicks", str(ord_clk))
-                    ]
-                    if isinstance(c, TursoCursor):
-                        c.execute_batch([("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", u) for u in s_updates])
-                    else:
-                        for u in s_updates:
-                            c.execute("INSERT OR REPLACE INTO site_stats VALUES (?, ?)", u)
-                        conn.commit()
-                    conn.close()
-                    get_all_stats_cached.clear()
+                        ("order_clicks", ord_clk)
+                    ])
                     st.success(tr("কোম্পানির তথ্য সফলভাবে আপডেট হয়েছে!", "Company info updated successfully!"))
                     st.rerun()
 
@@ -2105,7 +2084,6 @@ else:
                         st.error(tr("নতুন পাসওয়ার্ড দুটি মেলেনি!", "New passwords do not match!"))
                     else:
                         set_stat("admin_password", new_pw_input.strip())
-                        st.query_params["adm"] = get_admin_session_token()
                         st.success(tr("অ্যাডমিন পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে!", "Admin password changed successfully!"))
 
 # ==========================================================
@@ -2158,73 +2136,12 @@ with f_col1:
 with f_col2:
     if not st.session_state.admin_logged_in:
         with st.expander("Staff ERP Portal"):
-            with st.form("footer_admin_login_form"):
-                adm_pw = st.text_input("Admin Password", type="password", autocomplete="current-password")
-                if st.form_submit_button("Login to Backend"):
-                    real_adm_pw = get_stat("admin_password", "admin123")
-                    if adm_pw == real_adm_pw:
-                        st.session_state.admin_logged_in = True
-                        st.query_params["adm"] = get_admin_session_token()
-                        set_admin_tab("overview")
-                        st.rerun()
-                    else:
-                        st.error(tr("ভুল পাসওয়ার্ড!", "Incorrect Password!"))
-
-# ==========================================================
-# ৭. GUARANTEED SCROLL-TO-TOP / SCROLL-TO-CUSTOMIZER (RUNS AFTER DOM RENDER)
-# ==========================================================
-if st.session_state.get("scroll_to_top"):
-    components.html(
-        f"""
-        <!-- {datetime.now().timestamp()} -->
-        <script>
-            function forceScrollTop() {{
-                const doc = window.parent.document;
-                const selectors = [
-                    '[data-testid="stMain"]',
-                    '[data-testid="stAppViewContainer"]',
-                    'section.main',
-                    '.main'
-                ];
-                selectors.forEach(sel => {{
-                    const el = doc.querySelector(sel);
-                    if (el) {{
-                        el.scrollTop = 0;
-                        el.scrollTo({{top: 0, behavior: 'instant'}});
-                    }}
-                }});
-                const topAnchor = doc.getElementById('top-of-app') || doc.querySelector('.clean-hero-wrap');
-                if (topAnchor) {{
-                    topAnchor.scrollIntoView({{behavior: 'instant', block: 'start'}});
-                }}
-                window.parent.scrollTo(0, 0);
-            }}
-            forceScrollTop();
-            setTimeout(forceScrollTop, 80);
-            setTimeout(forceScrollTop, 250);
-            setTimeout(forceScrollTop, 500);
-        </script>
-        """,
-        height=0
-    )
-    st.session_state.scroll_to_top = False
-
-elif st.session_state.get("scroll_to_customizer"):
-    components.html(
-        f"""
-        <!-- {datetime.now().timestamp()} -->
-        <script>
-            function scrollToCustomizer() {{
-                const doc = window.parent.document;
-                const target = doc.getElementById('customizer-section');
-                if (target) {{
-                    target.scrollIntoView({{behavior: 'smooth', block: 'start'}});
-                }}
-            }}
-            setTimeout(scrollToCustomizer, 100);
-            setTimeout(scrollToCustomizer, 300);
-        </script>
-        """,
-        height=0
-    )
-    st.session_state.scroll_to_customizer = False
+            adm_pw = st.text_input("Admin Password", type="password", autocomplete="current-password", key="footer_adm_pw")
+            if st.button("Login to Backend"):
+                real_adm_pw = get_stat("admin_password", "admin123")
+                if adm_pw == real_adm_pw:
+                    st.session_state.admin_logged_in = True
+                    st.session_state.scroll_to_top = True
+                    st.rerun()
+                else:
+                    st.error(tr("ভুল পাসওয়ার্ড!", "Incorrect Password!"))
